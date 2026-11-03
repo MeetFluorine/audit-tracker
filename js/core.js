@@ -7,27 +7,67 @@ const hasSer=s=>!NOSER.has(s);
 // Column centres read from the report's own header row, so the parser adapts to any page width / zoom the i360 PDF was
 // printed at. Returns null when the header row is not on the page (then the fixed legacy positions are used).
 function colLayout(items){
- const by=s=>items.filter(i=>i.s===s),w=i=>i.w||0,mid=i=>i.x+w(i)/2,span=(a,b)=>(Math.min(a.x,b.x)+Math.max(a.x+w(a),b.x+w(b)))/2;
- const q=by('Quantity')[0];if(!q)return null;
- const band=a=>a.filter(i=>Math.abs(i.y-q.y)<35),one=s=>band(by(s))[0],lft=(s,r)=>r&&band(by(s)).filter(i=>i.x<r.x).sort((x,y)=>y.x-x.x)[0];
- const no=band(by('No')).filter(i=>i.x<100)[0],aud=one('Audit'),dat=one('Date'),dsc=one('Description'),mod=one('Model'),ser=one('Serial'),num=one('Number'),cod=one('Code'),non=one('Non'),qual=one('Quality'),uom=one('UOM'),prod=one('Product'),cat=one('category');
- const dI=lft('Item',dsc),cI=lft('Item',cod);
- if(![no,aud,dat,dsc,dI,mod,ser,num,cod,cI,non,qual,uom,prod,cat].every(Boolean))return null;
- const c=[mid(no),span(aud,dat),span(dI,dsc),mid(mod),span(ser,num),span(cI,cod),mid(non),mid(q),mid(qual),mid(uom),span(prod,cat)];
+ // Header words are matched by whole word, not by whole text item. The native i360 PDF emits
+ // separate items ("No", "Description", "Serial", "Number", "Code", "Non"), but a Chrome
+ // print-to-PDF merges them ("No.", "Item Description", "Serial Number", "Item Code",
+ // "Non SR") — exact matching returned null for every page of such a file, which made the
+ // parser fall back to fixed positions and find zero rows. Matching by word keeps both
+ // layouts working; a merged item already spans its column, so its centre is used directly.
+ const words=i=>i.s.toUpperCase().replace(/[^A-Z0-9 ]/g,'').split(/\s+/).filter(Boolean);
+ const has=(i,t)=>words(i).includes(t);
+ const w=i=>i.w||0,mid=i=>i.x+w(i)/2,span=(a,b)=>(Math.min(a.x,b.x)+Math.max(a.x+w(a),b.x+w(b)))/2;
+ const q=items.filter(i=>has(i,'QUANTITY'))[0];if(!q)return null;
+ const band=a=>a.filter(i=>Math.abs(i.y-q.y)<35);
+ // Pick the band item CLOSEST to the header baseline (q.y), not the first in pdf.js
+ // order: on the A4 print the meta block ("Auditor Mobile Number:", y 699) sits within
+ // 35pt of the header row (y 670) and precedes the real "Number" header in the stream,
+ // so first-match picked the meta line and span(Serial, Number) returned null.
+ const one=t=>band(items.filter(i=>has(i,t))).sort((a,b)=>(Math.abs(a.y-q.y)-Math.abs(b.y-q.y))||(a.x-b.x))[0];
+ const leftOf=(t,ref)=>band(items.filter(i=>has(i,t))).filter(i=>i.x<ref.x).sort((x,y)=>y.x-x.x)[0];
+ const no=band(items.filter(i=>has(i,'NO'))).sort((x,y)=>x.x-y.x)[0];
+ const aud=one('AUDIT'),dat=one('DATE'),dsc=one('DESCRIPTION'),mod=one('MODEL'),ser=one('SERIAL'),num=one('NUMBER'),cod=one('CODE'),non=one('NON'),qual=one('QUALITY'),uom=one('UOM'),prod=one('PRODUCT'),cat=one('CATEGORY');
+ if(![no,aud,dat,dsc,mod,ser,num,cod,non,qual,uom,prod,cat].every(Boolean))return null;
+ // Merged items ("Item Description", "Serial Number", "Item Code") already span the column;
+ // split headers need the neighbouring word ("Item" left of "Description"/"Code",
+ // "Number" right of "Serial") to form the same span.
+ const dI=leftOf('ITEM',dsc),cI=leftOf('ITEM',cod);
+ const descC=has(dsc,'ITEM')?mid(dsc):(dI?span(dI,dsc):null);
+ const serC=has(ser,'NUMBER')?mid(ser):span(ser,num);
+ const codeC=has(cod,'ITEM')?mid(cod):(cI?span(cI,cod):null);
+ if(![descC,serC,codeC].every(v=>v!==null&&v!==undefined))return null;
+ // A mobile Chrome print merges "Quantity Quality UOM" into ONE text item. Using its
+ // centre for all three columns makes the centres equal, which fails the monotonicity
+ // check below and returns null — the whole file then falls back to fixed positions.
+ // When several of those three words share one item, split it by word position instead:
+ // the word's centre within the item approximates its column centre well enough for the
+ // midpoint boundaries between columns (verified: qty 475, quality 498, UOM 516 on A4).
+ const THREE=['QUANTITY','QUALITY','UOM'];
+ const wordCentre=(it,wd)=>{const idx=it.s.toUpperCase().indexOf(wd);if(idx<0||!it.w)return mid(it);return it.x+it.w*(((idx+(idx+wd.length))/2)/it.s.length)};
+ const colC=(it,wd)=>THREE.filter(t=>words(it).includes(t)).length>1?wordCentre(it,wd):mid(it);
+ const c=[mid(no),span(aud,dat),descC,mid(mod),serC,codeC,mid(non),colC(q,'QUANTITY'),colC(qual,'QUALITY'),colC(uom,'UOM'),span(prod,cat)];
  for(let k=1;k<c.length;k++)if(!(c[k]>c[k-1]))return null;
- return{c,modelLeft:mod.x}}
+ return{c,modelLeft:mod.x,headerY:q.y}}
 // Rebuild logical audit rows from positioned PDF text. Rows are vertically centred on the S.No, so every
 // text item is assigned to the nearest S.No; columns are identified by x position (header-based layout, or the legacy fixed layout).
-function pageRows(items,L){
+function pageRows(items,L,isHeaderPage){
  const w=i=>i.w||0,cx=i=>i.x+w(i)/2,hq=items.find(i=>i.s==='Quantity'),top=L&&hq?hq.y-20:1e9,snX=L?(L.c[0]+L.c[1])/2:62;
- const sn=items.filter(i=>(L?cx(i)<snX:i.x<62)&&/^\d{1,5}$/.test(i.s)&&i.y<top),snSet=new Set(sn);
+ // On the A4 print the header row sits only ~19pt above the first data row, inside
+ // the 28pt nearest-row tolerance — so header words ("Item Description", "Serial
+ // Number", "Quantity Quality UOM", "SR / Non SR") were merged into record 1 and
+ // poisoned its type. Drop everything at/above the header baseline (minus a 10pt
+ // margin for the header's second line) before anchoring rows or assigning fields.
+ // ONLY on the page that actually carries the header: continuation pages have no
+ // header and their top rows sit above this y — applying the cut there dropped 42
+ // real rows from both test PDFs.
+ const hdrCut=L&&isHeaderPage&&L.headerY!==undefined?L.headerY-10:null;
+ const sn=items.filter(i=>(L?cx(i)<snX:i.x<62)&&/^\d{1,5}$/.test(i.s)&&i.y<top&&(hdrCut===null||i.y<hdrCut)),snSet=new Set(sn);
  const rows=sn.map(i=>({no:+i.s,y:i.y,c:{dt:[],d:[],m:[],s:[],k:[],t:[],q:[],l:[],u:[],p:[]}}));
  const NM=['sn','dt','d','m','s','k','t','q','l','u','p'];
  const colOf=i=>{if(!L){const x=i.x;return x<100?'dt':x<560?'d':x<588?'m':x<700?'s':x<770?'k':x<815?'t':x<860?'q':x<895?'l':x<920?'u':'p'}
   const c=L.c;if(i.x+w(i)<c[1]+(c[2]-c[1])*0.1)return'dt';
   let k=2;while(k<10&&cx(i)>=(c[k]+c[k+1])/2)k++;
   if(k===3&&i.x+w(i)<L.modelLeft)k=2;return NM[k]};
- for(const i of items){if(snSet.has(i)||(L?(cx(i)<snX||i.y>=top):i.x<62))continue;let b=null,bd=1e9;
+ for(const i of items){if(snSet.has(i)||(L?(cx(i)<snX||i.y>=top||(hdrCut!==null&&i.y>=hdrCut)):i.x<62))continue;let b=null,bd=1e9;
   for(const r of rows){const d=Math.abs(r.y-i.y);if(d<bd){bd=d;b=r}}
   if(!b||bd>(L?28:20))continue;
   b.c[colOf(i)].push(i)}
@@ -39,11 +79,16 @@ function auditFromRaw(raw){return raw.map(r=>{const t=r.type.replace(/\s+/g,' ')
 // pages = array of positioned text items per PDF page. Uses the header-based column layout; the legacy fixed layout is
 // kept as a fallback and is preferred only when it reads the file with fewer parsing issues than the header-based one.
 function auditFromPages(pages){
- let L=null;for(const p of pages){L=colLayout(p);if(L)break}
- const run=l=>auditFromRaw([].concat(...pages.map(p=>pageRows(p,l)))),legacy=run(null);
+ let L=null,hdrPage=-1;for(let i=0;i<pages.length;i++){L=colLayout(pages[i]);if(L){hdrPage=i;break}}
+ const run=l=>auditFromRaw([].concat(...pages.map((p,i)=>pageRows(p,l,i===hdrPage)))),legacy=run(null);
  if(!L)return legacy;
  const hdr=run(L),bad=r=>r.filter(x=>x.bad).length;
- return bad(hdr)<bad(legacy)?hdr:legacy}
+ // Never let an empty legacy run win on "0 parsing issues": an empty run has no issues
+ // only because it found nothing. Prefer the header run whenever the legacy run found
+ // nothing, and otherwise prefer fewer parsing issues (header run wins on a tie).
+ if(!hdr.length)return legacy;
+ if(!legacy.length)return hdr;
+ return bad(hdr)<=bad(legacy)?hdr:legacy}
 function stockFromWb(wb){
  const key=h=>String(h).toLowerCase().replace(/[^a-z0-9]/g,'');
  const A={itemCode:['itemcode'],itemQty:['itemqnty','itemqty','itemquantity'],itemSNo:['itemsno','itemserialno','itemserialnumber','serialnumber','serialno'],itemDescription:['itemdescription'],inventoryStatus:['inventorystatus'],itemQuality:['itemquality'],itemUom:['itemuom'],itemLotNo:['itemlotno'],location:['location'],sub:['substorename']};
