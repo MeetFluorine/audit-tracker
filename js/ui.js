@@ -35,12 +35,53 @@ async function loadStock(file){S.stock=null;reset();ready();info('#i1','x',file.
  chk();ready()}
 async function loadAudit(file){S.audit=null;reset();ready();info('#i2','p',file.name,'busy','Reading...',[],[]);await tick();
  try{libs();pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-  const doc=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise;let pg=[],head='';
+  const doc=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise;let pg=[],head='',ocr=false;
   for(let n=1;n<=doc.numPages;n++){const t=await(await doc.getPage(n)).getTextContent(),it=t.items.filter(i=>i.str.trim()).map(i=>({x:i.transform[4],y:i.transform[5],w:i.width||0,s:i.str.trim()}));
    if(n===1)head=it.map(i=>i.s).join(' ');pg.push(it);info('#i2','p',file.name,'busy','Reading page '+n+' of '+doc.numPages+'...',[],[]);if(n%3===0)await tick()}
-  const recs=auditFromPages(pg);if(!recs.length)throw new Error('PDF was loaded, but no audit records could be detected.');
-  const ok=recs.filter(r=>!r.bad),mm=head.match(/Substore Name\s*:\s*(\S+)/i),au={file:file.name,size:file.size,pages:doc.numPages,recs,sub:mm?mm[1]:''};S.audit=au;
+  if(!pg.reduce((t,p)=>t+p.length,0)){
+   // Image-only PDF (e.g. Microsoft Print to PDF): the file has no text layer at all,
+   // so pdf.js finds nothing. Fall back to OCR — render each page and read the words
+   // with Tesseract.js, then feed the same parser. Slower, and serials can have small
+   // reading errors, which are corrected against the stock list at match time.
+   if(!window.Tesseract)throw new Error('This PDF has no readable text (it looks like a scanned or image print) and the OCR library (Tesseract.js) did not load. Check the internet connection and reload.');
+   ocr=true;pg=[];let workers=[];
+   try{
+    // OCR is CPU-bound and one page takes 30-100s, so read the pages in
+    // parallel with up to 3 workers (one per CPU core, capped at 3). Pages
+    // are reassembled in order afterwards; the parser only sees the list.
+    const nW=Math.min(3,doc.numPages,navigator.hardwareConcurrency||3);
+    const mk=()=>Tesseract.createWorker('eng',1,{workerPath:'https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.1/worker.min.js',corePath:'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.0/tesseract-core.wasm.js',langPath:'https://tessdata.projectnaptha.com/4.0.0/',gzip:false});
+    workers=await Promise.all(Array.from({length:nW},mk));
+    let done=0;
+    const readPage=async n=>{
+     const page=await doc.getPage(n),vp=page.getViewport({scale:3}),cv=document.createElement('canvas');cv.width=vp.width;cv.height=vp.height;
+     await page.render({canvasContext:cv.getContext('2d'),viewport:vp}).promise;
+     const{data}=await workers[(n-1)%nW].recognize(cv),it=data.words.filter(w=>w.text.trim()).map(w=>({x:w.bbox.x0/3,y:vp.height/3-w.bbox.y1/3,w:(w.bbox.x1-w.bbox.x0)/3,s:w.text.trim()}));
+     done++;info('#i2','p',file.name,'busy','No text in this PDF — reading with OCR ('+done+' of '+doc.numPages+' pages)...',[],[]);
+     return{n,it};
+    };
+    const out=await Promise.all(Array.from({length:doc.numPages},(_,i)=>readPage(i+1)));
+    out.sort((a,b)=>a.n-b.n);
+    for(const r of out){
+     // Tesseract returns words in block order, not reading order, so the page-1
+     // header joined as-is reads "Substore Name: 9) airtel SFX-..." (the "9)"
+     // is a stray mark left of the value). Sort top-to-bottom, left-to-right
+     // for the header text only; the parser itself is order-insensitive.
+     if(r.n===1)head=[...r.it].sort((a,b)=>b.y-a.y||a.x-b.x).map(i=>i.s).join(' ');pg.push(r.it);
+    }
+    await tick();
+   }finally{for(const w of workers)await w.terminate()}
+  }
+  const recs=auditFromPages(pg);if(!recs.length)throw new Error('PDF was loaded, but no audit records could be detected. If this is a scanned or image print, re-print it from i360 in Chrome (Print → Save as PDF) so the PDF keeps its text.');
+  if(ocr){const badN=recs.filter(r=>r.bad).length;
+   // Tesseract.js cannot read dense image tables reliably (on the Channapatna
+   // PDF it found only 13 of 34 rows on page 1). A wrong variance is worse
+   // than no variance: refuse to continue when the OCR read is poor, and
+   // tell the user to re-print with text instead.
+   if(badN/recs.length>0.10)throw new Error('OCR read this PDF but '+badN+' of '+recs.length+' records have parsing issues, so the result would be unreliable. Re-print it from i360 in Chrome (Print → Save as PDF) so the PDF keeps its text, then load that file instead.')}
+  const ok=recs.filter(r=>!r.bad),mm=head.match(/Substore Name[\s\S]{0,60}?([A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]+)/i)||head.match(/Substore Name\s*:\s*(\S+)/i),au={file:file.name,size:file.size,pages:doc.numPages,recs,sub:mm?mm[1]:'',ocr};S.audit=au;
   const sr=ok.filter(r=>r.srType==='SR').length,m=[],bad=recs.length-ok.length,mx=Math.max(...recs.map(r=>r.auditNo)),seq=new Set(recs.map(r=>r.auditNo)).size;
+  if(ocr)m.push(['w','This PDF had no text layer, so it was read with OCR. Serial numbers and item codes may have small reading errors — those that match the stock list are corrected at match time and noted in the Remark column.']);
   if(bad)m.push(['w',bad+' audit records have parsing issues (see Other issues after matching).']);
   if(mx!==recs.length||seq!==recs.length)m.push(['w','Parsed '+recs.length+' records but highest S.No is '+mx+'. Some rows may not have been detected.']);
   info('#i2','p',file.name,'ok','File loaded',[['Audit records',nf(recs.length)],['Audit serials',nf(sr)],['Quantity items',nf(ok.length-sr)]],m,doc.numPages+' pages'+(au.sub?'. Substore: '+au.sub:''))}
@@ -50,9 +91,12 @@ function chk(){const a=S.stock&&S.stock.sub,b=S.audit&&S.audit.sub;if(a&&b&&norm
 async function step(l,p){$('#pl').textContent=l;$('#pb').style.width=p+'%';await tick()}
 $('#match').onclick=async()=>{$('#prog').style.display='block';$('#match').disabled=true;$('#res').style.display='none';
  try{await step('Normalizing identifiers...',20);await step('Separating SR and Non-SR records...',40);await step('Matching serial numbers and item codes...',60);
+  let ocrNote='';
+  if(S.audit.ocr){const rs=rescueOcrSerials(S.audit.recs,S.stock.recs.filter(r=>r.itemSNo).map(r=>r.itemSNo)),rc=rescueOcrCodes(S.audit.recs,[...new Set(S.stock.recs.map(r=>r.itemCode).filter(Boolean))]);
+   if(rs.fixed||rc.fixed)ocrNote='OCR corrections against the stock list: '+rs.fixed+' serials and '+rc.fixed+' item codes. The original readings are in the Remark column.'}
   const r=matchAll(S.stock,S.audit);await step('Calculating quantity variance...',85);S.res=r;S.res.at=new Date();
   r.rows.forEach(x=>{x.rank=ORDER.indexOf(x.status);x.serial=x.sno||x.aSno;x.blob=(x.code+' '+x.serial+' '+x.desc+' '+x.status+' '+x.detail+' '+x.qual+' '+x.inv+' '+x.note).toLowerCase()});
-  S.tab=r.sum.total?'attn':'all';S.sort={k:'rank',d:1};$('#fsort').value='rank:1';populate();summary();tabs();S.page=0;render();$('#res').style.display='block';$('#dl').disabled=false;await step('Complete',100);proc();$('#res').scrollIntoView({behavior:'smooth'})}
+  S.tab=r.sum.total?'attn':'all';S.sort={k:'rank',d:1};$('#fsort').value='rank:1';populate();summary();tabs();S.page=0;render();$('#res').style.display='block';$('#dl').disabled=false;await step('Complete',100);proc();if(ocrNote){const d=document.createElement('div');d.className='msg w';d.textContent=ocrNote;$('#proc').appendChild(d)}$('#res').scrollIntoView({behavior:'smooth'})}
  catch(e){await step('Error: '+e.message,0)}ready()};
 function summary(){const s=S.res.sum,n=nf,tot=S.res.rows.length,pct=tot?s.matches/tot*100:0;
  $('#rbar').style.width=pct+'%';$('#rcnt').textContent=n(s.matches)+' / '+n(tot);$('#rpct').textContent=pct.toFixed(1)+'% matched';
