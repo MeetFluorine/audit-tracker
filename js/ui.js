@@ -38,9 +38,14 @@ async function loadAudit(file){S.audit=null;reset();ready();info('#i2','p',file.
   const doc=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise;let pg=[],head='';
   for(let n=1;n<=doc.numPages;n++){const t=await(await doc.getPage(n)).getTextContent(),it=t.items.filter(i=>i.str.trim()).map(i=>({x:i.transform[4],y:i.transform[5],w:i.width||0,s:i.str.trim()}));
    if(n===1)head=it.map(i=>i.s).join(' ');pg.push(it);info('#i2','p',file.name,'busy','Reading page '+n+' of '+doc.numPages+'...',[],[]);if(n%3===0)await tick()}
-  const recs=auditFromPages(pg);if(!recs.length)throw new Error('PDF was loaded, but no audit records could be detected.');
-  const ok=recs.filter(r=>!r.bad),mm=head.match(/Substore Name\s*:\s*(\S+)/i),au={file:file.name,size:file.size,pages:doc.numPages,recs,sub:mm?mm[1]:''};S.audit=au;
+  let recs=auditFromPages(pg),ocrSub='',viaOcr=false;
+  // Image-only PDF (no text layer): read it with OCR instead
+  if(!recs.length&&pg.reduce((t,p)=>t+p.length,0)<30*doc.numPages){
+   const o=await ocrAudit(doc,t=>info('#i2','p',file.name,'busy',t,[],[]));recs=auditFromRaw(o.raw);recs.forEach((r,i)=>{if(o.raw[i].note)r.ocrNote=o.raw[i].note});ocrSub=o.sub;viaOcr=true}
+  if(!recs.length)throw new Error('PDF was loaded, but no audit records could be detected.');
+  const ok=recs.filter(r=>!r.bad),mm=head.match(/Substore Name\s*:\s*(\S+)/i),au={file:file.name,size:file.size,pages:doc.numPages,recs,sub:mm?mm[1]:ocrSub,ocr:viaOcr};S.audit=au;
   const sr=ok.filter(r=>r.srType==='SR').length,m=[],bad=recs.length-ok.length,mx=Math.max(...recs.map(r=>r.auditNo)),seq=new Set(recs.map(r=>r.auditNo)).size;
+  if(viaOcr)m.push(['w','Image-only PDF: the text was read with OCR. Serials and item codes that differ from the stock report only by look-alike characters (0/O, 1/I, 5/S, 8/B...) are corrected when matching and marked "OCR" in Remark. Please verify quantities of non-serialised items and rows marked "Possible OCR misread".']);
   if(bad)m.push(['w',bad+' audit records have parsing issues (see Other issues after matching).']);
   if(mx!==recs.length||seq!==recs.length)m.push(['w','Parsed '+recs.length+' records but highest S.No is '+mx+'. Some rows may not have been detected.']);
   info('#i2','p',file.name,'ok','File loaded',[['Audit records',nf(recs.length)],['Audit serials',nf(sr)],['Quantity items',nf(ok.length-sr)]],m,doc.numPages+' pages'+(au.sub?'. Substore: '+au.sub:''))}
@@ -50,7 +55,7 @@ function chk(){const a=S.stock&&S.stock.sub,b=S.audit&&S.audit.sub;if(a&&b&&norm
 async function step(l,p){$('#pl').textContent=l;$('#pb').style.width=p+'%';await tick()}
 $('#match').onclick=async()=>{$('#prog').style.display='block';$('#match').disabled=true;$('#res').style.display='none';
  try{await step('Normalizing identifiers...',20);await step('Separating SR and Non-SR records...',40);await step('Matching serial numbers and item codes...',60);
-  const r=matchAll(S.stock,S.audit);await step('Calculating quantity variance...',85);S.res=r;S.res.at=new Date();
+  S.snap=S.audit.ocr?ocrSnap(S.audit,S.stock):S.audit;const r=matchAll(S.stock,S.snap);await step('Calculating quantity variance...',85);S.res=r;S.res.at=new Date();
   r.rows.forEach(x=>{x.rank=ORDER.indexOf(x.status);x.serial=x.sno||x.aSno;x.blob=(x.code+' '+x.serial+' '+x.desc+' '+x.status+' '+x.detail+' '+x.qual+' '+x.inv+' '+x.note).toLowerCase()});
   S.tab=r.sum.total?'attn':'all';S.sort={k:'rank',d:1};$('#fsort').value='rank:1';populate();summary();tabs();S.page=0;render();$('#res').style.display='block';$('#dl').disabled=false;await step('Complete',100);proc();$('#res').scrollIntoView({behavior:'smooth'})}
  catch(e){await step('Error: '+e.message,0)}ready()};
@@ -78,6 +83,6 @@ let tm;['q','fc','fn'].forEach(i=>$('#'+i).oninput=()=>{clearTimeout(tm);tm=setT
 $('#pp').onclick=()=>{S.page--;render()};$('#pnx').onclick=()=>{S.page++;render()};
 $('#th').onclick=e=>{const k=e.target.closest('th');if(!k)return;const key=k.dataset.k;S.sort=S.sort.k===key||(key==='status'&&S.sort.k==='rank')?{k:S.sort.k,d:-S.sort.d}:{k:key,d:1};if(key==='status')S.sort.k='rank';render()};
 function proc(){const st=S.stock,au=S.audit,ok=st.recs.filter(r=>!r.bad),aok=au.recs.filter(r=>!r.bad),ss=ok.filter(r=>r.itemSNo).length,as=aok.filter(r=>r.srType==='SR').length,c=(l,a,b,c)=>'<span>'+l+': '+nf(a)+' records | '+nf(b)+' serials | '+nf(c)+' items</span>';
- $('#proc').innerHTML='<h3>Processing summary</h3><div class="pcols"><div><small>Substore</small><b>'+esc(st.sub||au.sub||'-')+'</b></div><div><small>Stock file</small><b>'+esc(st.file)+'</b></div><div><small>Audit file</small><b>'+esc(au.file)+'</b></div><div><small>Processed</small><b>'+S.res.at.toLocaleString('en-GB')+'</b></div><div class="fd"><small>File details</small>'+c('Stock',st.recs.length,ss,ok.length-ss)+c('Audit',au.recs.length,as,aok.length-as)+'</div></div>'}
+ $('#proc').innerHTML='<h3>Processing summary</h3><div class="pcols"><div><small>Substore</small><b>'+esc(st.sub||au.sub||'-')+'</b></div><div><small>Stock file</small><b>'+esc(st.file)+'</b></div><div><small>Audit file</small><b>'+esc(au.file)+'</b></div><div><small>Processed</small><b>'+S.res.at.toLocaleString('en-GB')+'</b></div><div class="fd"><small>File details</small>'+c('Stock',st.recs.length,ss,ok.length-ss)+c('Audit',au.recs.length,as,aok.length-as)+'</div></div>'+(au.ocr&&S.snap?'<div class="msg w">Audit PDF was read with OCR. '+nf(S.snap.ocrFixed||0)+' serial / item code values were corrected against the stock report; '+nf(S.snap.ocrHints||0)+' serials could not be matched but look similar to a stock serial (see Remark).</div>':'')}
 $('#clr').onclick=()=>{S.stock=S.audit=null;reset();S.list=[];['#i1','#i2','#kpis','#strip','#tabs','#tb','#th','#proc'].forEach(i=>$(i).innerHTML='');['#f1','#f2','#q','#fc','#fn'].forEach(i=>$(i).value='');ready()};
 wire(1,loadStock);wire(2,loadAudit);
