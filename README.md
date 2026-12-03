@@ -32,6 +32,7 @@ Compare a *Specific Substore Stock Report* (Excel) with an *Airtel i360 PV audit
 - 🔍 **Serial and quantity matching** in one run, with item-code mismatches, duplicate serials and unreadable rows flagged separately
 - 🗂️ **Review tabs:** Needs attention, Missing in audit, Extra in audit, Quantity difference, Other issues, Matched, All records
 - 🎛️ **Filters and search** by type, item code, serial number, quality, inventory status and free text
+- 🖼️ **Image PDF support:** scanned or image-only audit PDFs are read with OCR in the browser; serial and item-code slips are corrected against the stock report only when exactly one stock value is a look-alike match, and every correction is marked in Remark
 - 🔒 **Private by design:** everything runs client-side, nothing is uploaded anywhere
 - 📱 **Responsive** layout that works on desktop and mobile
 
@@ -59,6 +60,7 @@ pv-recon-tracker/
 └── js/
     ├── core.js       parsing, normalisation, matching engine
     ├── ui.js         upload, dashboard, filters, table
+    ├── ocr.js        OCR for image-only PDFs (Tesseract.js) and OCR clean-up
     └── export.js     styled Excel export
 ```
 
@@ -67,6 +69,7 @@ pv-recon-tracker/
 - **Vanilla JavaScript**, HTML and CSS (no build step)
 - [SheetJS](https://sheetjs.com/) reads the stock Excel
 - [PDF.js](https://mozilla.github.io/pdf.js/) reads the audit PDF
+- [Tesseract.js](https://github.com/naptha/tesseract.js) OCR for image-only PDFs (loaded on demand from jsDelivr, only when the PDF has no text layer)
 - [ExcelJS](https://github.com/exceljs/exceljs) writes the styled report
 
 All libraries load from cdnjs, so an internet connection is needed on first load.

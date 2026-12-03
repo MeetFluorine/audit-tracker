@@ -151,7 +151,7 @@ function matchAll(st,au){
  for(const c of [...sG.keys(),...[...aG.keys()].filter(k=>!sG.has(k))]){
   const s=sG.get(c)||[],a=aG.get(c)||[],sQ=s.reduce((t,r)=>t+r.itemQty,0),aQ=a.reduce((t,r)=>t+r.quantity,0),nt=[];
   for(const[l,v]of[['description',uq(s,'itemDescription')],['quality',uq(s,'itemQuality')],['UOM',uq(s,'itemUom')],['audit UOM',uq(a,'uom')]])if(v.length>1)nt.push(l+': '+v.join(' | '));
-  const note=[s.length>1?s.length+' stock rows aggregated':'',a.length>1?a.length+' audit rows aggregated':'',nt.length?'MULTIPLE ATTRIBUTE VALUES ('+nt.join('; ')+')':''].filter(Boolean).join('; ');
+  const note=[a.map(r=>r.ocrNote).filter(Boolean).join('; '),s.length>1?s.length+' stock rows aggregated':'',a.length>1?a.length+' audit rows aggregated':'',nt.length?'MULTIPLE ATTRIBUTE VALUES ('+nt.join('; ')+')':''].filter(Boolean).join('; ');
   const d=rd(aQ-sQ);let status,detail;
   if(!s.length){status='EXTRA IN AUDIT';detail='ONLY IN AUDIT'}else if(!a.length){status='MISSING IN AUDIT';detail='NOT FOUND IN AUDIT'}
   else if(d===0){status='MATCHED';detail=''}else{status='QUANTITY VARIANCE';detail=d<0?'SHORT IN AUDIT':'EXCESS IN AUDIT'}
