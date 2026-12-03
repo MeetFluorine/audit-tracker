@@ -126,50 +126,6 @@ function stockFromWb(wb){
   }}
  throw new Error('Unable to identify the Item_Code and Item_Qnty columns in any sheet of this Excel file.');
 }
-// OCR look-alike rescue (image-only PDFs only — never for text PDFs).
-// OCR misreads look-alike characters in serials (0 as O, 1 as I, 8 as B, ...).
-// An OCR'd serial that is not in the stock list is corrected ONLY when a single
-// character swap (or removing one extra character) yields EXACTLY ONE stock
-// serial. If zero or two stock serials fit, the serial is left as read — it is
-// never a guess. The original reading is kept on r.ocrFixed so the variance
-// sheet can show what OCR actually read.
-// The O/C pair earned its place on 1 Dec 2026: the same Channapatna serial was
-// read ANKCDC... in one OCR run and ANKODC... in the next, and both "extra"
-// serials resolved uniquely to stock serials only once O/C was included.
-const OCR_PAIRS=[['0','O'],['1','I'],['1','L'],['5','S'],['8','B'],['2','Z'],['9','G'],['7','T'],['O','C']];
-function ocrVariants(s){
- const cands=new Set();
- for(let i=0;i<s.length;i++){
-  for(const[a,b]of OCR_PAIRS){
-   if(s[i]===a)cands.add(s.slice(0,i)+b+s.slice(i+1));
-   else if(s[i]===b)cands.add(s.slice(0,i)+a+s.slice(i+1));
-  }
-  cands.add(s.slice(0,i)+s.slice(i+1));
- }
- return[...cands];
-}
-function rescueOcrSerials(auditRecs,stockSerials){
- const set=new Set(stockSerials);let fixed=0;const notes=[];
- for(const r of auditRecs){
-  if(r.srType!=='SR'||!r.serialNumber||set.has(r.serialNumber))continue;
-  const hits=[...new Set(ocrVariants(r.serialNumber))].filter(v=>set.has(v));
-  if(hits.length===1){const from=r.serialNumber;notes.push({from,to:hits[0]});r.serialNumber=hits[0];r.ocrFixed=from;fixed++;}
- }
- return{fixed,notes};
-}
-// Same look-alike rescue for item codes: OCR reads "B0HSTBYT5" as "BOHSTBYT5",
-// which would otherwise show as ITEM CODE MISMATCH on serial rows and as a
-// phantom EXTRA / MISSING code on quantity rows. Same rule — unique stock code
-// or leave it alone. The original reading is kept on r.ocrFixedCode.
-function rescueOcrCodes(auditRecs,stockCodes){
- const set=new Set(stockCodes);let fixed=0;const notes=[];
- for(const r of auditRecs){
-  if(!r.itemCode||set.has(r.itemCode))continue;
-  const hits=[...new Set(ocrVariants(r.itemCode))].filter(v=>set.has(v));
-  if(hits.length===1){notes.push({from:r.itemCode,to:hits[0]});r.itemCode=hits[0];r.ocrFixedCode=notes[notes.length-1].from;fixed++;}
- }
- return{fixed,notes};
-}
 function matchAll(st,au){
  const out=[],rd=n=>Math.round(n*1e6)/1e6;
  const mk=o=>{const r=Object.assign({status:'',detail:'',type:'SR',code:'',desc:'',inv:'',sQty:0,aQty:0,qual:'',sno:'',aCode:'',aSno:'',note:''},o);r.var=r.status==='PARSING ISSUE'?0:rd(r.aQty-r.sQty);out.push(r)};
@@ -180,17 +136,17 @@ function matchAll(st,au){
  const sM=grp(sSR,'itemSNo'),aM=grp(aSR,'serialNumber');
  for(const r of sSR){const a=aM.get(r.itemSNo),sd=sM.get(r.itemSNo).length>1,ad=a?a.length>1:false;
   const b={type:'SR',code:r.itemCode,desc:r.itemDescription,inv:r.inventoryStatus,sQty:r.itemQty,qual:r.itemQuality,sno:r.itemSNo};
-  if(!a){mk(Object.assign(b,{status:'MISSING IN AUDIT',detail:'SERIAL NOT FOUND IN AUDIT'+(sd?' (DUPLICATE SERIAL IN STOCK '+sM.get(r.itemSNo).length+'x)':'')}));continue}
+  if(!a){mk(Object.assign(b,{status:'MISSING IN AUDIT',detail:'SERIAL NOT FOUND IN AUDIT'+(sd?' (DUPLICATE SERIAL IN STOCK '+sM.get(r.itemSNo).length+'x)':'') ,note:au.rev&&au.rev[r.itemSNo]?'Possible OCR misread: audit has similar serial '+au.rev[r.itemSNo]:''}));continue}
   b.aSno=a[0].serialNumber;b.aCode=a[0].itemCode;b.aQty=a.reduce((t,x)=>t+x.quantity,0);
-  if(a[0].ocrFixed)b.note='OCR read serial as "'+a[0].ocrFixed+'"';
-  if(a[0].ocrFixedCode)b.note=(b.note?b.note+'; ':'')+'OCR read code as "'+a[0].ocrFixedCode+'"';
+  if(a[0].ocrNote)b.note=a[0].ocrNote;
+  if(a[0].hint)b.note=(b.note?b.note+'; ':'')+a[0].hint;
   if(sd||ad){b.status='DUPLICATE SERIAL';b.detail=[sd?'DUPLICATE SERIAL IN STOCK ('+sM.get(r.itemSNo).length+'x)':'',ad?'DUPLICATE SERIAL IN AUDIT ('+a.length+'x)':''].filter(Boolean).join('; ')}
   else if(a[0].itemCode!==r.itemCode){b.status='ITEM CODE MISMATCH';b.detail='SERIAL MATCH / ITEM CODE MISMATCH (stock '+r.itemCode+', audit '+a[0].itemCode+')'}
   else if(rd(b.aQty)!==rd(r.itemQty)){b.status='QUANTITY VARIANCE';b.detail='SERIAL MATCHED, QUANTITY DIFFERS'}
   else b.status='MATCHED';
   mk(b)}
  for(const r of aSR){if(sM.has(r.serialNumber))continue;const n=aM.get(r.serialNumber).length;
-  mk({status:n>1?'DUPLICATE SERIAL':'EXTRA IN AUDIT',detail:n>1?'DUPLICATE SERIAL IN AUDIT ('+n+'x); NOT IN STOCK':'SERIAL NOT IN STOCK',type:'SR',code:r.itemCode,desc:r.itemDescription,aQty:r.quantity,qual:r.quality,aCode:r.itemCode,aSno:r.serialNumber})}
+  mk({status:n>1?'DUPLICATE SERIAL':'EXTRA IN AUDIT',detail:n>1?'DUPLICATE SERIAL IN AUDIT ('+n+'x); NOT IN STOCK':'SERIAL NOT IN STOCK',type:'SR',code:r.itemCode,desc:r.itemDescription,aQty:r.quantity,qual:r.quality,aCode:r.itemCode,aSno:r.serialNumber,note:[r.ocrNote,r.hint].filter(Boolean).join('; ')})}
  const sG=grp(sNS,'itemCode'),aG=grp(aNS,'itemCode'),uq=(a,f)=>[...new Set(a.map(r=>r[f]).filter(x=>x&&x!=='-'))];
  for(const c of [...sG.keys(),...[...aG.keys()].filter(k=>!sG.has(k))]){
   const s=sG.get(c)||[],a=aG.get(c)||[],sQ=s.reduce((t,r)=>t+r.itemQty,0),aQ=a.reduce((t,r)=>t+r.quantity,0),nt=[];

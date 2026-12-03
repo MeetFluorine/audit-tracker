@@ -22,7 +22,7 @@ Compare a *Specific Substore Stock Report* (Excel) with an *Airtel i360 PV audit
 
 | Step | What happens |
 |---|---|
-| **1. Upload** | Drop the stock report (`.xlsx`) and the audit preview (`.pdf`). Columns and substore are detected automatically. |
+| **1. Upload** | Drop the stock report (`.xlsx`) and the audit preview (`.pdf`). Columns and substore are detected automatically. Image-only PDFs (no text layer) are read with built-in OCR. |
 | **2. Match** | Serialised items are matched by serial number, non-serialised items by item code and quantity. |
 | **3. Review** | A dashboard shows missing, extra and quantity differences, with tabs, filters, search and sorting. |
 | **4. Download** | One click exports a formatted Excel report, ready to share. |
