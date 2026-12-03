@@ -12,7 +12,7 @@ const CATORD=['missSR','missNS','extraSR','extraNS','other'];
 function remark(r){const c=cat(r);
  if(c==='missNS')return r.status==='MISSING IN AUDIT'?'Not counted in audit':'Audit is short by '+nf(-r.var);
  if(c==='extraNS')return r.status==='EXTRA IN AUDIT'?'Not in system stock':'Audit has '+nf(r.var)+' more than system stock';
- if(c==='missSR')return'Serial not found in audit';if(c==='extraSR')return'Serial not in system stock';
+ if(c==='missSR')return'Serial not found in audit'+(r.detail&&r.detail.indexOf('DUPLICATE')>=0?' (duplicate in stock)':'');if(c==='extraSR')return'Serial not in system stock';
  return[r.detail,r.note].filter(Boolean).join('. ')}
 // ---- Workbook styling (taken from the reference formatted report) ----
 // Summary sheet: merged + centred purple title, Substore / Generated lines, then the table (header on row 6).
@@ -56,11 +56,11 @@ function buildWorkbook(R,stock,audit){
  const codes=codeSummary(R,stock,audit),H=['Item_Code','Item_Description','Type','System_Stock','Scanned_in_Audit','Matched','Missing','Extra','Result'];
  sheet(wb,'Summary',codes.map(x=>({Item_Code:x.code,Item_Description:x.desc,Type:x.type,System_Stock:x.sys,Scanned_in_Audit:x.aud,Matched:x.matched,Missing:x.miss,Extra:x.extra,Result:x.result})),[11.7,40,13,14,17.8,10,8.9,6.9,17.7],H,{title:XS.title,numCols:[3,4,5,6,7]});
  const N=(base,n)=>base+' ('+n+')';
- sheet(wb,N('Overall Variance',v.length),v.map(r=>({Variance_Type:CATNAME[r.c],Item_Code:r.code,Item_Description:r.desc,Item_SNo:r.serial,Inventory_Status:r.inv,Item_Quality:r.qual,Stock_Qnty:r.sQty,Audit_Qnty:r.aQty,Difference:r.var,Remark:remark(r)})),[32.8,14.8,46,22.8,18.8,17.6,12.2,12.3,11.8,33.3],['Variance_Type','Item_Code','Item_Description','Item_SNo','Inventory_Status','Item_Quality','Stock_Qnty','Audit_Qnty','Difference','Remark']);
+ sheet(wb,N('Overall Variance',v.length),v.map(r=>({Variance_Type:CATNAME[r.c],Item_Code:r.code,Item_Description:r.desc,Item_SNo:r.sno||r.aSno||'',Inventory_Status:r.inv,Item_Quality:r.qual,Stock_Qnty:r.sQty,Audit_Qnty:r.aQty,Difference:r.var,Remark:remark(r)})),[32.8,14.8,46,22.8,18.8,17.6,12.2,12.3,11.8,33.3],['Variance_Type','Item_Code','Item_Description','Item_SNo','Inventory_Status','Item_Quality','Stock_Qnty','Audit_Qnty','Difference','Remark']);
  sheet(wb,N('Missing Serialised',mS.length),mS.map(r=>({Item_Code:r.code,Item_Description:r.desc,Item_SNo:r.sno,Inventory_Status:r.inv,Item_Quality:r.qual,Item_Qnty:r.sQty})),[14.8,60.8,22.8,20.8,14.8,11.5],['Item_Code','Item_Description','Item_SNo','Inventory_Status','Item_Quality','Item_Qnty']);
  sheet(wb,N('Missing Non-Serialised',mN.length),mN.map(r=>({Item_Code:r.code,Item_Description:r.desc,Inventory_Status:r.inv,Item_Quality:r.qual,System_Stock:r.sQty,Scanned_in_Audit:r.aQty,Short_By:-r.var,Remark:remark(r)})),[14.8,60.8,18.8,14.8,13.8,16.8,10.8,36.8],['Item_Code','Item_Description','Inventory_Status','Item_Quality','System_Stock','Scanned_in_Audit','Short_By','Remark']);
  sheet(wb,N('Extra in Audit',eAll.length),eAll.map(r=>({Type:r.c==='extraSR'?'Serialised':'Non-serialised',Item_Code:r.code,Item_Description:r.desc,Item_SNo:r.aSno,Item_Quality:r.qual,System_Stock:r.sQty,Scanned_in_Audit:r.aQty,Extra_By:r.aQty-r.sQty,Remark:remark(r)})),[15.8,14.8,60.8,22.8,14.8,14,17.8,10.8,40.8],['Type','Item_Code','Item_Description','Item_SNo','Item_Quality','System_Stock','Scanned_in_Audit','Extra_By','Remark']);
- if(oth.length)sheet(wb,N('Other Issues',oth.length),oth.map(r=>({Item_Code:r.code,Item_SNo:r.serial,Item_Description:r.desc,Stock_Qnty:r.sQty,Audit_Qnty:r.aQty,Remark:remark(r)})),[14.8,22.8,60.8,12.8,12.8,80.8],['Item_Code','Item_SNo','Item_Description','Stock_Qnty','Audit_Qnty','Remark']);
+ if(oth.length)sheet(wb,N('Other Issues',oth.length),oth.map(r=>({Item_Code:r.code,Item_SNo:r.sno||r.aSno||'',Item_Description:r.desc,Stock_Qnty:r.sQty,Audit_Qnty:r.aQty,Remark:remark(r)})),[14.8,22.8,60.8,12.8,12.8,80.8],['Item_Code','Item_SNo','Item_Description','Stock_Qnty','Audit_Qnty','Remark']);
  return{wb,name:'PV_Inventory_Variance_'+sub.replace(/[^\w-]/g,'_')+'_'+stamp(R.at)+'.xlsx'}}
 $('#dl').onclick=async()=>{try{if(!window.ExcelJS)throw new Error('Excel export library (ExcelJS) did not load. Check the internet connection and reload.');
  const o=buildWorkbook(S.res,S.stock,S.audit),buf=await o.wb.xlsx.writeBuffer(),a=document.createElement('a');

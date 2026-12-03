@@ -95,40 +95,68 @@ function ocrSnap(au,st){
 const TESS_URL='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
 function loadScript(src){return new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=()=>no(new Error('Could not load the OCR library. Check the internet connection and try again.'));document.head.appendChild(s)})}
 const wordsOf=d=>d.words||[].concat(...(d.blocks||[]).map(b=>[].concat(...(b.paragraphs||[]).map(p=>[].concat(...(p.lines||[]).map(l=>l.words||[]))))));
+// Page render scale (4 = 288 DPI) and the extra scale applied to each column crop.
+const K=4,UP=1.5,ALNUM='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+// Reads one page: renders it, detects the table grid lines when not yet known, and
+// OCRs each column crop on its own. Returns the page data plus any grid layout and
+// substore found (page 1 only). One worker reads one page at a time — a worker is
+// never shared by two concurrent pages, because setParameters + recognize must not
+// interleave across pages.
+async function ocrPage(doc,n,worker,say,LY){
+ say('OCR: rendering page '+n+' of '+doc.numPages+'...');
+ const page=await doc.getPage(n),v1=page.getViewport({scale:1}),vp=page.getViewport({scale:K}),cv=document.createElement('canvas');
+ cv.width=Math.ceil(vp.width);cv.height=Math.ceil(vp.height);const cx=cv.getContext('2d');cx.fillStyle='#fff';cx.fillRect(0,0,cv.width,cv.height);
+ await page.render({canvasContext:cx,viewport:vp}).promise;
+ let sub='';
+ if(!LY){ // find the table's vertical grid lines on the first page that shows a full table
+  const y0=Math.floor(cv.height*.3),hh=Math.floor(cv.height*.6),d=cx.getImageData(0,y0,cv.width,hh).data,prof=new Float32Array(cv.width);
+  for(let y=0;y<hh;y+=2)for(let x=0;x<cv.width;x++)if(d[(y*cv.width+x)*4]<140)prof[x]++;
+  for(let x=0;x<cv.width;x++)prof[x]/=hh/2;
+  const gl=ocrGridLines(prof);if(gl.length===12)LY=ocrLayout(gl)}
+ const L=LY||ocrLayout(),W=v1.width,H=v1.height,read=async(f,y0,y1,wl,psm,scale)=>{
+  const x0=Math.floor(f[0]*cv.width),w=Math.floor((f[1]-f[0])*cv.width),t=Math.floor(y0*cv.height),h=Math.floor((y1-y0)*cv.height),c=document.createElement('canvas');
+  c.width=Math.floor(w*scale);c.height=Math.floor(h*scale);const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.imageSmoothingQuality='high';g.drawImage(cv,x0,t,w,h,0,0,c.width,c.height);
+  await worker.setParameters({tessedit_pageseg_mode:psm,tessedit_char_whitelist:wl});
+  const{data}=await worker.recognize(c);
+  return wordsOf(data).filter(x=>x.text&&x.text.trim()).map(x=>({x:(x0+x.bbox.x0/scale)/K,y:(t+x.bbox.y0/scale)/K,w:(x.bbox.x1-x.bbox.x0)/scale/K,h:(x.bbox.y1-x.bbox.y0)/scale/K,s:x.text.trim()}))};
+ let main=[];
+ for(const[k,a,b,wl]of L.crops){say('OCR: page '+n+' of '+doc.numPages+', reading '+({serial:'serial numbers',code:'item codes',type:'SR / Non SR',qty:'quantity',qu:'quality and UOM'})[k]+'...');
+  main=main.concat(await read([a,b],.04,.98,wl==='D'?'0123456789':ALNUM,'6',UP))}
+ const qty2=await read(L.crops[3].slice(1,3),.04,.98,'0123456789','6',3);
+ say('OCR: page '+n+' of '+doc.numPages+', reading S.No and description...');
+ const sn=await read(L.sn,.04,.98,'0123456789','6',UP),desc=await read(L.desc,.04,.98,'','6',1);
+ if(n===1){const top=await read([0,1],0,.16,'','6',1),ln=top.length?ocrOrder(top).reduce((a,w)=>{const l=a[a.length-1];if(l&&Math.abs(l.y-w.y)<6)l.t.push(w.s);else a.push({y:w.y,t:[w.s]});return a},[]):[];
+  const i=ln.findIndex(l=>/substore\s*name/i.test(l.t.join(' ')));
+  if(i>=0){
+   // The value may sit on the same line ("Substore Name : SFX-...") or on the
+   // next line — check the same line first, then the next line's last word.
+   const line=ln[i].t.join(' '),m=line.match(/substore\s*name\s*:?\s*(.+)$/i),same=m&&m[1].trim()?m[1].trim().split(/\s+/).pop():'';
+   if(same&&/-/.test(same))sub=same;
+   else if(ln[i+1])sub=ln[i+1].t[ln[i+1].t.length-1]}}
+ const pg={W,H,main,qty2,sn,desc,cols:L.cols,cell:[]};
+ // Non-serialised quantities decide the shortage, so each such quantity cell is re-read on its own (single line, digits only)
+ const ns=ocrRows([pg]).filter(r=>r.type==='NON SR');
+ for(let i=0;i<ns.length;i++){say('OCR: page '+n+' of '+doc.numPages+', checking quantities ('+(i+1)+'/'+ns.length+')...');
+  const w=await read(L.crops[3].slice(1,3),Math.max(0,ns[i].y0/H),Math.min(1,ns[i].y1/H),'0123456789','7',4);
+  if(w.length)pg.cell.push({cy:(ns[i].y0+ns[i].y1)/2,s:ocrOrder(w).map(x=>x.s).join('')})}
+ cv.width=cv.height=0;page.cleanup();
+ return{n,pg,LY,sub}}
 async function ocrAudit(doc,say){
  if(!window.Tesseract){say('Loading OCR engine...');await loadScript(TESS_URL)}
- const K=4,UP=1.5,ALNUM='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',worker=await Tesseract.createWorker('eng'),pages=[];let sub='',LY=null;
+ // OCR is CPU-bound and one page takes 60-90s, so read the pages in parallel with
+ // up to 3 workers (one per CPU core, capped at 3). Page 1 goes first so its
+ // detected grid lines are shared with the other pages; the remaining pages are
+ // read in batches of 3 (one page per worker, never shared), then reassembled
+ // in page order.
+ const nW=Math.min(3,doc.numPages,navigator.hardwareConcurrency||3),workers=[];
  try{
-  for(let n=1;n<=doc.numPages;n++){
-   say('OCR: rendering page '+n+' of '+doc.numPages+'...');
-   const page=await doc.getPage(n),v1=page.getViewport({scale:1}),vp=page.getViewport({scale:K}),cv=document.createElement('canvas');
-   cv.width=Math.ceil(vp.width);cv.height=Math.ceil(vp.height);const cx=cv.getContext('2d');cx.fillStyle='#fff';cx.fillRect(0,0,cv.width,cv.height);
-   await page.render({canvasContext:cx,viewport:vp}).promise;
-   if(!LY){ // find the table's vertical grid lines on the first page that shows a full table
-    const y0=Math.floor(cv.height*.3),hh=Math.floor(cv.height*.6),d=cx.getImageData(0,y0,cv.width,hh).data,prof=new Float32Array(cv.width);
-    for(let y=0;y<hh;y+=2)for(let x=0;x<cv.width;x++)if(d[(y*cv.width+x)*4]<140)prof[x]++;
-    for(let x=0;x<cv.width;x++)prof[x]/=hh/2;
-    const gl=ocrGridLines(prof);if(gl.length===12)LY=ocrLayout(gl)}
-   const L=LY||ocrLayout(),W=v1.width,H=v1.height,read=async(f,y0,y1,wl,psm,scale)=>{
-    const x0=Math.floor(f[0]*cv.width),w=Math.floor((f[1]-f[0])*cv.width),t=Math.floor(y0*cv.height),h=Math.floor((y1-y0)*cv.height),c=document.createElement('canvas');
-    c.width=Math.floor(w*scale);c.height=Math.floor(h*scale);const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.imageSmoothingQuality='high';g.drawImage(cv,x0,t,w,h,0,0,c.width,c.height);
-    await worker.setParameters({tessedit_pageseg_mode:psm,tessedit_char_whitelist:wl});
-    const{data}=await worker.recognize(c);
-    return wordsOf(data).filter(x=>x.text&&x.text.trim()).map(x=>({x:(x0+x.bbox.x0/scale)/K,y:(t+x.bbox.y0/scale)/K,w:(x.bbox.x1-x.bbox.x0)/scale/K,h:(x.bbox.y1-x.bbox.y0)/scale/K,s:x.text.trim()}))};
-   let main=[];
-   for(const[k,a,b,wl]of L.crops){say('OCR: page '+n+' of '+doc.numPages+', reading '+({serial:'serial numbers',code:'item codes',type:'SR / Non SR',qty:'quantity',qu:'quality and UOM'})[k]+'...');
-    main=main.concat(await read([a,b],.04,.98,wl==='D'?'0123456789':ALNUM,'6',UP))}
-   const qty2=await read(L.crops[3].slice(1,3),.04,.98,'0123456789','6',3);
-   say('OCR: page '+n+' of '+doc.numPages+', reading S.No and description...');
-   const sn=await read(L.sn,.04,.98,'0123456789','6',UP),desc=await read(L.desc,.04,.98,'','6',1);
-   if(n===1){const top=await read([0,1],0,.16,'','6',1),ln=top.length?ocrOrder(top).reduce((a,w)=>{const l=a[a.length-1];if(l&&Math.abs(l.y-w.y)<6)l.t.push(w.s);else a.push({y:w.y,t:[w.s]});return a},[]):[];
-    const i=ln.findIndex(l=>/substore\s*name/i.test(l.t.join(' ')));if(i>=0&&ln[i+1])sub=ln[i+1].t[ln[i+1].t.length-1]}
-   const pg={W,H,main,qty2,sn,desc,cols:L.cols,cell:[]};
-   // Non-serialised quantities decide the shortage, so each such quantity cell is re-read on its own (single line, digits only)
-   const ns=ocrRows([pg]).filter(r=>r.type==='NON SR');
-   for(let i=0;i<ns.length;i++){say('OCR: page '+n+' of '+doc.numPages+', checking quantities ('+(i+1)+'/'+ns.length+')...');
-    const w=await read(L.crops[3].slice(1,3),Math.max(0,ns[i].y0/H),Math.min(1,ns[i].y1/H),'0123456789','7',4);
-    if(w.length)pg.cell.push({cy:(ns[i].y0+ns[i].y1)/2,s:ocrOrder(w).map(x=>x.s).join('')})}
-   pages.push(pg);cv.width=cv.height=0;page.cleanup()}
- }finally{await worker.terminate()}
- return{raw:ocrRows(pages),sub}}
+  for(let i=0;i<nW;i++)workers.push(await Tesseract.createWorker('eng'));
+  const first=await ocrPage(doc,1,workers[0],say,null);
+  const LY=first.LY,pages=[first.pg];let done=1;
+  say('OCR: page 1 of '+doc.numPages+' done ('+done+' of '+doc.numPages+' pages)...');
+  for(let s=2;s<=doc.numPages;s+=nW){
+   const batch=await Promise.all(Array.from({length:Math.min(nW,doc.numPages-s+1)},(_,i)=>ocrPage(doc,s+i,workers[i],say,LY)));
+   batch.sort((a,b)=>a.n-b.n);
+   for(const r of batch){pages.push(r.pg);done++;say('OCR: '+done+' of '+doc.numPages+' pages done...')}}
+  return{raw:ocrRows(pages),sub:first.sub}
+ }finally{for(const w of workers)await w.terminate()}}

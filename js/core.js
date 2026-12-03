@@ -13,7 +13,10 @@ function colLayout(items){
  // "Non SR") — exact matching returned null for every page of such a file, which made the
  // parser fall back to fixed positions and find zero rows. Matching by word keeps both
  // layouts working; a merged item already spans its column, so its centre is used directly.
- const words=i=>i.s.toUpperCase().replace(/[^A-Z0-9 ]/g,'').split(/\s+/).filter(Boolean);
+ // OCR (line-level boxes) merges harder still — "ItemDescription", "Quantity|QualityUOM" —
+ // so split camelCase boundaries BEFORE upper-casing, and treat any non-alphanumeric as
+ // a word separator. Data values are never matched this way, only header words.
+ const words=i=>i.s.replace(/([a-z])([A-Z])/g,'$1 $2').toUpperCase().replace(/[^A-Z0-9 ]/g,' ').split(/\s+/).filter(Boolean);
  const has=(i,t)=>words(i).includes(t);
  const w=i=>i.w||0,mid=i=>i.x+w(i)/2,span=(a,b)=>(Math.min(a.x,b.x)+Math.max(a.x+w(a),b.x+w(b)))/2;
  const q=items.filter(i=>has(i,'QUANTITY'))[0];if(!q)return null;
@@ -26,7 +29,7 @@ function colLayout(items){
  const leftOf=(t,ref)=>band(items.filter(i=>has(i,t))).filter(i=>i.x<ref.x).sort((x,y)=>y.x-x.x)[0];
  const no=band(items.filter(i=>has(i,'NO'))).sort((x,y)=>x.x-y.x)[0];
  const aud=one('AUDIT'),dat=one('DATE'),dsc=one('DESCRIPTION'),mod=one('MODEL'),ser=one('SERIAL'),num=one('NUMBER'),cod=one('CODE'),non=one('NON'),qual=one('QUALITY'),uom=one('UOM'),prod=one('PRODUCT'),cat=one('CATEGORY');
- if(![no,aud,dat,dsc,mod,ser,num,cod,non,qual,uom,prod,cat].every(Boolean))return null;
+ if(![no,aud,dat,dsc,ser,num,cod,non,qual,uom,prod,cat].every(Boolean))return null;
  // Merged items ("Item Description", "Serial Number", "Item Code") already span the column;
  // split headers need the neighbouring word ("Item" left of "Description"/"Code",
  // "Number" right of "Serial") to form the same span.
@@ -35,6 +38,16 @@ function colLayout(items){
  const serC=has(ser,'NUMBER')?mid(ser):span(ser,num);
  const codeC=has(cod,'ITEM')?mid(cod):(cI?span(cI,cod):null);
  if(![descC,serC,codeC].every(v=>v!==null&&v!==undefined))return null;
+ // A print variant may have NO Model column at all (Chrome print-to-PDF of the i360
+ // report, e.g. Channapatna Dec 2026: S.No | Audit Date | Item Description | Serial
+ // Number | Item Code | SR/Non SR | Quantity | Quality | UOM | Product Category).
+ // The only "Model" words are then inside descriptions ("Model:Wifi..."), a row or
+ // more below the header and left of the description centre. Accept a Model header
+ // only when its word sits on the header baseline and between the Description and
+ // Serial centres; otherwise build the layout without a Model column. (Verified
+ // 2 Dec 2026: the Channapatna header has no Model word; the nearest "Model" is a
+ // data word 14pt below the Quantity baseline.)
+ const hasModel=!!(mod&&Math.abs(mod.y-q.y)<=8&&mid(mod)>descC&&mid(mod)<serC);
  // A mobile Chrome print merges "Quantity Quality UOM" into ONE text item. Using its
  // centre for all three columns makes the centres equal, which fails the monotonicity
  // check below and returns null — the whole file then falls back to fixed positions.
@@ -44,9 +57,10 @@ function colLayout(items){
  const THREE=['QUANTITY','QUALITY','UOM'];
  const wordCentre=(it,wd)=>{const idx=it.s.toUpperCase().indexOf(wd);if(idx<0||!it.w)return mid(it);return it.x+it.w*(((idx+(idx+wd.length))/2)/it.s.length)};
  const colC=(it,wd)=>THREE.filter(t=>words(it).includes(t)).length>1?wordCentre(it,wd):mid(it);
- const c=[mid(no),span(aud,dat),descC,mid(mod),serC,codeC,mid(non),colC(q,'QUANTITY'),colC(qual,'QUALITY'),colC(uom,'UOM'),span(prod,cat)];
+ const c=hasModel?[mid(no),span(aud,dat),descC,mid(mod),serC,codeC,mid(non),colC(q,'QUANTITY'),colC(qual,'QUALITY'),colC(uom,'UOM'),span(prod,cat)]
+  :[mid(no),span(aud,dat),descC,serC,codeC,mid(non),colC(q,'QUANTITY'),colC(qual,'QUALITY'),colC(uom,'UOM'),span(prod,cat)];
  for(let k=1;k<c.length;k++)if(!(c[k]>c[k-1]))return null;
- return{c,modelLeft:mod.x,headerY:q.y}}
+ return{c,modelLeft:hasModel?mod.x:null,headerY:q.y,hasModel}}
 // Rebuild logical audit rows from positioned PDF text. Rows are vertically centred on the S.No, so every
 // text item is assigned to the nearest S.No; columns are identified by x position (header-based layout, or the legacy fixed layout).
 function pageRows(items,L,isHeaderPage){
@@ -62,11 +76,13 @@ function pageRows(items,L,isHeaderPage){
  const hdrCut=L&&isHeaderPage&&L.headerY!==undefined?L.headerY-10:null;
  const sn=items.filter(i=>(L?cx(i)<snX:i.x<62)&&/^\d{1,5}$/.test(i.s)&&i.y<top&&(hdrCut===null||i.y<hdrCut)),snSet=new Set(sn);
  const rows=sn.map(i=>({no:+i.s,y:i.y,c:{dt:[],d:[],m:[],s:[],k:[],t:[],q:[],l:[],u:[],p:[]}}));
- const NM=['sn','dt','d','m','s','k','t','q','l','u','p'];
+ // Without a Model column the layout has 10 centres, not 11 — the 'm' slot drops
+ // out and every later column shifts one place left (NM has no 'm' then).
+ const NM=L&&L.hasModel===false?['sn','dt','d','s','k','t','q','l','u','p']:['sn','dt','d','m','s','k','t','q','l','u','p'];
  const colOf=i=>{if(!L){const x=i.x;return x<100?'dt':x<560?'d':x<588?'m':x<700?'s':x<770?'k':x<815?'t':x<860?'q':x<895?'l':x<920?'u':'p'}
   const c=L.c;if(i.x+w(i)<c[1]+(c[2]-c[1])*0.1)return'dt';
-  let k=2;while(k<10&&cx(i)>=(c[k]+c[k+1])/2)k++;
-  if(k===3&&i.x+w(i)<L.modelLeft)k=2;return NM[k]};
+  let k=2;while(k<c.length-1&&cx(i)>=(c[k]+c[k+1])/2)k++;
+  if(k===3&&L.hasModel!==false&&i.x+w(i)<L.modelLeft)k=2;return NM[k]};
  for(const i of items){if(snSet.has(i)||(L?(cx(i)<snX||i.y>=top||(hdrCut!==null&&i.y>=hdrCut)):i.x<62))continue;let b=null,bd=1e9;
   for(const r of rows){const d=Math.abs(r.y-i.y);if(d<bd){bd=d;b=r}}
   if(!b||bd>(L?28:20))continue;
@@ -120,15 +136,17 @@ function matchAll(st,au){
  const sM=grp(sSR,'itemSNo'),aM=grp(aSR,'serialNumber');
  for(const r of sSR){const a=aM.get(r.itemSNo),sd=sM.get(r.itemSNo).length>1,ad=a?a.length>1:false;
   const b={type:'SR',code:r.itemCode,desc:r.itemDescription,inv:r.inventoryStatus,sQty:r.itemQty,qual:r.itemQuality,sno:r.itemSNo};
-  if(!a){mk(Object.assign(b,sd?{status:'DUPLICATE SERIAL',detail:'DUPLICATE SERIAL IN STOCK ('+sM.get(r.itemSNo).length+'x); NOT FOUND IN AUDIT'}:{status:'MISSING IN AUDIT',detail:'SERIAL NOT FOUND IN AUDIT',note:au.rev&&au.rev[r.itemSNo]?'Possible OCR misread: audit has similar serial '+au.rev[r.itemSNo]:''}));continue}
-  b.aSno=a[0].serialNumber;b.aCode=a[0].itemCode;b.note=a[0].ocrNote||'';b.aQty=a.reduce((t,x)=>t+x.quantity,0);
+  if(!a){mk(Object.assign(b,{status:'MISSING IN AUDIT',detail:'SERIAL NOT FOUND IN AUDIT'+(sd?' (DUPLICATE SERIAL IN STOCK '+sM.get(r.itemSNo).length+'x)':'') ,note:au.rev&&au.rev[r.itemSNo]?'Possible OCR misread: audit has similar serial '+au.rev[r.itemSNo]:''}));continue}
+  b.aSno=a[0].serialNumber;b.aCode=a[0].itemCode;b.aQty=a.reduce((t,x)=>t+x.quantity,0);
+  if(a[0].ocrNote)b.note=a[0].ocrNote;
+  if(a[0].hint)b.note=(b.note?b.note+'; ':'')+a[0].hint;
   if(sd||ad){b.status='DUPLICATE SERIAL';b.detail=[sd?'DUPLICATE SERIAL IN STOCK ('+sM.get(r.itemSNo).length+'x)':'',ad?'DUPLICATE SERIAL IN AUDIT ('+a.length+'x)':''].filter(Boolean).join('; ')}
   else if(a[0].itemCode!==r.itemCode){b.status='ITEM CODE MISMATCH';b.detail='SERIAL MATCH / ITEM CODE MISMATCH (stock '+r.itemCode+', audit '+a[0].itemCode+')'}
   else if(rd(b.aQty)!==rd(r.itemQty)){b.status='QUANTITY VARIANCE';b.detail='SERIAL MATCHED, QUANTITY DIFFERS'}
   else b.status='MATCHED';
   mk(b)}
  for(const r of aSR){if(sM.has(r.serialNumber))continue;const n=aM.get(r.serialNumber).length;
-  mk({status:n>1?'DUPLICATE SERIAL':'EXTRA IN AUDIT',detail:n>1?'DUPLICATE SERIAL IN AUDIT ('+n+'x); NOT IN STOCK':'SERIAL NOT IN STOCK',type:'SR',code:r.itemCode,desc:r.itemDescription,aQty:r.quantity,qual:r.quality,aCode:r.itemCode,aSno:r.serialNumber,note:r.hint||r.ocrNote||''})}
+  mk({status:n>1?'DUPLICATE SERIAL':'EXTRA IN AUDIT',detail:n>1?'DUPLICATE SERIAL IN AUDIT ('+n+'x); NOT IN STOCK':'SERIAL NOT IN STOCK',type:'SR',code:r.itemCode,desc:r.itemDescription,aQty:r.quantity,qual:r.quality,aCode:r.itemCode,aSno:r.serialNumber,note:[r.ocrNote,r.hint].filter(Boolean).join('; ')})}
  const sG=grp(sNS,'itemCode'),aG=grp(aNS,'itemCode'),uq=(a,f)=>[...new Set(a.map(r=>r[f]).filter(x=>x&&x!=='-'))];
  for(const c of [...sG.keys(),...[...aG.keys()].filter(k=>!sG.has(k))]){
   const s=sG.get(c)||[],a=aG.get(c)||[],sQ=s.reduce((t,r)=>t+r.itemQty,0),aQ=a.reduce((t,r)=>t+r.quantity,0),nt=[];

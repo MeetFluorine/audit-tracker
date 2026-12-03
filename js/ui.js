@@ -35,17 +35,30 @@ async function loadStock(file){S.stock=null;reset();ready();info('#i1','x',file.
  chk();ready()}
 async function loadAudit(file){S.audit=null;reset();ready();info('#i2','p',file.name,'busy','Reading...',[],[]);await tick();
  try{libs();pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-  const doc=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise;let pg=[],head='';
+  const doc=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise;let pg=[],head='',ocr=false,recs,ocrSub='';
   for(let n=1;n<=doc.numPages;n++){const t=await(await doc.getPage(n)).getTextContent(),it=t.items.filter(i=>i.str.trim()).map(i=>({x:i.transform[4],y:i.transform[5],w:i.width||0,s:i.str.trim()}));
    if(n===1)head=it.map(i=>i.s).join(' ');pg.push(it);info('#i2','p',file.name,'busy','Reading page '+n+' of '+doc.numPages+'...',[],[]);if(n%3===0)await tick()}
-  let recs=auditFromPages(pg),ocrSub='',viaOcr=false;
-  // Image-only PDF (no text layer): read it with OCR instead
-  if(!recs.length&&pg.reduce((t,p)=>t+p.length,0)<30*doc.numPages){
-   const o=await ocrAudit(doc,t=>info('#i2','p',file.name,'busy',t,[],[]));recs=auditFromRaw(o.raw);recs.forEach((r,i)=>{if(o.raw[i].note)r.ocrNote=o.raw[i].note});ocrSub=o.sub;viaOcr=true}
-  if(!recs.length)throw new Error('PDF was loaded, but no audit records could be detected.');
-  const ok=recs.filter(r=>!r.bad),mm=head.match(/Substore Name\s*:\s*(\S+)/i),au={file:file.name,size:file.size,pages:doc.numPages,recs,sub:mm?mm[1]:ocrSub,ocr:viaOcr};S.audit=au;
+  if(!pg.reduce((t,p)=>t+p.length,0)){
+   // Image-only PDF (e.g. Microsoft Print to PDF): the file has no text layer at
+   // all, so pdf.js finds nothing. Read it with OCR (js/ocr.js) — each table
+   // column is cropped and read on its own inside the detected grid lines, rows
+   // are anchored on the item code, and quantities are read twice. Pages are
+   // read in parallel (up to 3 workers). Serials and item codes can still have
+   // small reading errors, which are corrected against the stock list at match time.
+   ocr=true;
+   const o=await ocrAudit(doc,t=>info('#i2','p',file.name,'busy',t,[],[]));
+   recs=auditFromRaw(o.raw);recs.forEach((r,i)=>{if(o.raw[i].note)r.ocrNote=o.raw[i].note});ocrSub=o.sub;
+  }else recs=auditFromPages(pg);if(!recs.length)throw new Error('PDF was loaded, but no audit records could be detected. If this is a scanned or image print, re-print it from i360 in Chrome (Print → Save as PDF) so the PDF keeps its text.');
+  if(ocr){const badN=recs.filter(r=>r.bad).length;
+   // Column-crop OCR reads far better than whole-page OCR (on the Channapatna
+   // PDF it found 34 of 34 rows on page 1, where whole-page OCR found 13),
+   // but a poor read is still possible. A wrong variance is worse than no
+   // variance: refuse to continue when the OCR read is poor, and tell the
+   // user to re-print with text instead.
+   if(badN/recs.length>0.10)throw new Error('OCR read this PDF but '+badN+' of '+recs.length+' records have parsing issues, so the result would be unreliable. Re-print it from i360 in Chrome (Print → Save as PDF) so the PDF keeps its text, then load that file instead.')}
+  const ok=recs.filter(r=>!r.bad),mm=head.match(/Substore Name[\s\S]{0,60}?([A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]+)/i)||head.match(/Substore Name\s*:\s*(\S+)/i),au={file:file.name,size:file.size,pages:doc.numPages,recs,sub:mm?mm[1]:ocrSub,ocr};S.audit=au;
   const sr=ok.filter(r=>r.srType==='SR').length,m=[],bad=recs.length-ok.length,mx=Math.max(...recs.map(r=>r.auditNo)),seq=new Set(recs.map(r=>r.auditNo)).size;
-  if(viaOcr)m.push(['w','Image-only PDF: the text was read with OCR. Serials and item codes that differ from the stock report only by look-alike characters (0/O, 1/I, 5/S, 8/B...) are corrected when matching and marked "OCR" in Remark. Please verify quantities of non-serialised items and rows marked "Possible OCR misread".']);
+  if(ocr)m.push(['w','This PDF had no text layer, so it was read with OCR (one column at a time). Serial numbers and item codes may have small reading errors — those that match the stock list are corrected at match time and noted in the Remark column. Please verify quantities of non-serialised items and rows marked "Possible OCR misread".']);
   if(bad)m.push(['w',bad+' audit records have parsing issues (see Other issues after matching).']);
   if(mx!==recs.length||seq!==recs.length)m.push(['w','Parsed '+recs.length+' records but highest S.No is '+mx+'. Some rows may not have been detected.']);
   info('#i2','p',file.name,'ok','File loaded',[['Audit records',nf(recs.length)],['Audit serials',nf(sr)],['Quantity items',nf(ok.length-sr)]],m,doc.numPages+' pages'+(au.sub?'. Substore: '+au.sub:''))}
@@ -55,7 +68,8 @@ function chk(){const a=S.stock&&S.stock.sub,b=S.audit&&S.audit.sub;if(a&&b&&norm
 async function step(l,p){$('#pl').textContent=l;$('#pb').style.width=p+'%';await tick()}
 $('#match').onclick=async()=>{$('#prog').style.display='block';$('#match').disabled=true;$('#res').style.display='none';
  try{await step('Normalizing identifiers...',20);await step('Separating SR and Non-SR records...',40);await step('Matching serial numbers and item codes...',60);
-  S.snap=S.audit.ocr?ocrSnap(S.audit,S.stock):S.audit;const r=matchAll(S.stock,S.snap);await step('Calculating quantity variance...',85);S.res=r;S.res.at=new Date();
+  if(S.audit.ocr)S.snap=ocrSnap(S.audit,S.stock);
+  const r=matchAll(S.stock,S.audit.ocr?S.snap:S.audit);await step('Calculating quantity variance...',85);S.res=r;S.res.at=new Date();
   r.rows.forEach(x=>{x.rank=ORDER.indexOf(x.status);x.serial=x.sno||x.aSno;x.blob=(x.code+' '+x.serial+' '+x.desc+' '+x.status+' '+x.detail+' '+x.qual+' '+x.inv+' '+x.note).toLowerCase()});
   S.tab=r.sum.total?'attn':'all';S.sort={k:'rank',d:1};$('#fsort').value='rank:1';populate();summary();tabs();S.page=0;render();$('#res').style.display='block';$('#dl').disabled=false;await step('Complete',100);proc();$('#res').scrollIntoView({behavior:'smooth'})}
  catch(e){await step('Error: '+e.message,0)}ready()};
