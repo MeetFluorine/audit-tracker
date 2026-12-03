@@ -120,20 +120,20 @@ function matchAll(st,au){
  const sM=grp(sSR,'itemSNo'),aM=grp(aSR,'serialNumber');
  for(const r of sSR){const a=aM.get(r.itemSNo),sd=sM.get(r.itemSNo).length>1,ad=a?a.length>1:false;
   const b={type:'SR',code:r.itemCode,desc:r.itemDescription,inv:r.inventoryStatus,sQty:r.itemQty,qual:r.itemQuality,sno:r.itemSNo};
-  if(!a){mk(Object.assign(b,sd?{status:'DUPLICATE SERIAL',detail:'DUPLICATE SERIAL IN STOCK ('+sM.get(r.itemSNo).length+'x); NOT FOUND IN AUDIT'}:{status:'MISSING IN AUDIT',detail:'SERIAL NOT FOUND IN AUDIT'}));continue}
-  b.aSno=a[0].serialNumber;b.aCode=a[0].itemCode;b.aQty=a.reduce((t,x)=>t+x.quantity,0);
+  if(!a){mk(Object.assign(b,sd?{status:'DUPLICATE SERIAL',detail:'DUPLICATE SERIAL IN STOCK ('+sM.get(r.itemSNo).length+'x); NOT FOUND IN AUDIT'}:{status:'MISSING IN AUDIT',detail:'SERIAL NOT FOUND IN AUDIT',note:au.rev&&au.rev[r.itemSNo]?'Possible OCR misread: audit has similar serial '+au.rev[r.itemSNo]:''}));continue}
+  b.aSno=a[0].serialNumber;b.aCode=a[0].itemCode;b.note=a[0].ocrNote||'';b.aQty=a.reduce((t,x)=>t+x.quantity,0);
   if(sd||ad){b.status='DUPLICATE SERIAL';b.detail=[sd?'DUPLICATE SERIAL IN STOCK ('+sM.get(r.itemSNo).length+'x)':'',ad?'DUPLICATE SERIAL IN AUDIT ('+a.length+'x)':''].filter(Boolean).join('; ')}
   else if(a[0].itemCode!==r.itemCode){b.status='ITEM CODE MISMATCH';b.detail='SERIAL MATCH / ITEM CODE MISMATCH (stock '+r.itemCode+', audit '+a[0].itemCode+')'}
   else if(rd(b.aQty)!==rd(r.itemQty)){b.status='QUANTITY VARIANCE';b.detail='SERIAL MATCHED, QUANTITY DIFFERS'}
   else b.status='MATCHED';
   mk(b)}
  for(const r of aSR){if(sM.has(r.serialNumber))continue;const n=aM.get(r.serialNumber).length;
-  mk({status:n>1?'DUPLICATE SERIAL':'EXTRA IN AUDIT',detail:n>1?'DUPLICATE SERIAL IN AUDIT ('+n+'x); NOT IN STOCK':'SERIAL NOT IN STOCK',type:'SR',code:r.itemCode,desc:r.itemDescription,aQty:r.quantity,qual:r.quality,aCode:r.itemCode,aSno:r.serialNumber})}
+  mk({status:n>1?'DUPLICATE SERIAL':'EXTRA IN AUDIT',detail:n>1?'DUPLICATE SERIAL IN AUDIT ('+n+'x); NOT IN STOCK':'SERIAL NOT IN STOCK',type:'SR',code:r.itemCode,desc:r.itemDescription,aQty:r.quantity,qual:r.quality,aCode:r.itemCode,aSno:r.serialNumber,note:r.hint||r.ocrNote||''})}
  const sG=grp(sNS,'itemCode'),aG=grp(aNS,'itemCode'),uq=(a,f)=>[...new Set(a.map(r=>r[f]).filter(x=>x&&x!=='-'))];
  for(const c of [...sG.keys(),...[...aG.keys()].filter(k=>!sG.has(k))]){
   const s=sG.get(c)||[],a=aG.get(c)||[],sQ=s.reduce((t,r)=>t+r.itemQty,0),aQ=a.reduce((t,r)=>t+r.quantity,0),nt=[];
   for(const[l,v]of[['description',uq(s,'itemDescription')],['quality',uq(s,'itemQuality')],['UOM',uq(s,'itemUom')],['audit UOM',uq(a,'uom')]])if(v.length>1)nt.push(l+': '+v.join(' | '));
-  const note=[s.length>1?s.length+' stock rows aggregated':'',a.length>1?a.length+' audit rows aggregated':'',nt.length?'MULTIPLE ATTRIBUTE VALUES ('+nt.join('; ')+')':''].filter(Boolean).join('; ');
+  const note=[a.map(r=>r.ocrNote).filter(Boolean).join('; '),s.length>1?s.length+' stock rows aggregated':'',a.length>1?a.length+' audit rows aggregated':'',nt.length?'MULTIPLE ATTRIBUTE VALUES ('+nt.join('; ')+')':''].filter(Boolean).join('; ');
   const d=rd(aQ-sQ);let status,detail;
   if(!s.length){status='EXTRA IN AUDIT';detail='ONLY IN AUDIT'}else if(!a.length){status='MISSING IN AUDIT';detail='NOT FOUND IN AUDIT'}
   else if(d===0){status='MATCHED';detail=''}else{status='QUANTITY VARIANCE';detail=d<0?'SHORT IN AUDIT':'EXCESS IN AUDIT'}
